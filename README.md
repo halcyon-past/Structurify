@@ -6,6 +6,22 @@
 
 Built on a completely decoupled **Serverless Fan-Out Architecture** on Google Cloud Platform (GCP), Structurify ensures 0% web server blocking, high resilience under burst loads, and highly cost-effective scaling. It utilizes a **LangGraph** Map-Reduce pipeline to gracefully process files of immense scale by dynamically batching and error-correcting the LLM output.
 
+```mermaid
+flowchart LR
+    A[Upload<br/>Direct to GCS] --> B[API Gateway<br/>FastAPI]
+    B --> C[Queue / Async Worker<br/>Pub/Sub + Cloud Run]
+    C --> D[LLM Extraction &<br/>Schema Validation]
+    D -->|Valid| E[Output<br/>DuckDB -> CSV/ZIP]
+    D -->|Malformed / 429| F[Retry / DLQ<br/>Backoff + LangGraph 3x]
+    F -->|Retry| D
+    F -->|Max Attempts| G[Fail Job / DLQ]
+```
+
+### Reliability & Trade-offs
+- **Backpressure & Rate Limiting**: Large spreadsheets are chunked (default 500 rows/chunk) and throttled via Cloud Run concurrency limits, Pub/Sub push flow control, and Tenacity exponential backoff on `429` responses to protect upstream LLM quotas. See [ARCHITECTURE.md](./ARCHITECTURE.md#5-backpressure--rate-limiting) for trade-offs between chunk size, concurrency, and tail latency.
+- **Retry & Idempotency**: Transient `429`/`5xx` errors use exponential backoff (with jitter recommended for thundering-herd protection), while malformed LLM outputs enter a 3-attempt LangGraph self-correction loop before failing fast or routing to a DLQ. See [ARCHITECTURE.md](./ARCHITECTURE.md#6-retry-dlq--idempotency).
+- **Partial Failure Isolation**: Succeeded chunks persist deterministically to `jobs/{job_id}/results/chunk_{chunk_id}.json` in GCS, while a failed chunk marks the job `failed` in Firestore and triggers early abort across sibling workers via a 15s TTL cache so already-succeeded work isn't wasted. See [ARCHITECTURE.md](./ARCHITECTURE.md#6-retry-dlq--idempotency).
+
 ---
 
 ## <img src="./docs/icons/architecture.svg" width="28" align="absbottom" alt="architecture" /> Core Features

@@ -147,11 +147,34 @@ sequenceDiagram
 **Problem:** Large files can take several minutes to process. Users might close the browser tab.
 **Solution:** If a file is larger than 1 MB, the Worker instantly sends an HTML email containing a tracking link (`/track?jobId=...`) the moment the file begins chunking. A secondary success email delivers the final download link, guaranteeing the user never loses their data.
 
-### 5. Rate Limits & Cloud Run Concurrency
-**Problem:** LLM Free Tier limits allow a maximum of 15 Requests Per Minute (RPM) and 1,500 Requests Per Day. A 50-chunk file processed completely in parallel by Cloud Run will instantly trigger a `429 RESOURCE_EXHAUSTED` error.
-**Solution:** Tenacity is used inside the `LLMEngine` to automatically perform exponential backoffs (up to 60s) on `429` errors. For production, upgrading the GCP project to a paid tier removes this limit, allowing Cloud Run to process 1,000+ chunks concurrently.
+### 5. Backpressure & Rate Limiting
+**Problem:** A 10,000-row spreadsheet splits into ~20 chunks (at the default 500 rows/chunk), and multiple concurrent uploads can easily fan out hundreds of parallel `/process-chunk` invocations. Without backpressure, Cloud Run auto-scaling will slam upstream LLM RPM/TPM limits and trigger cascading `429 RESOURCE_EXHAUSTED` failures.
 
-### 6. Observability, Telemetry & Billing
+**How Structurify Controls Burst Traffic:**
+- **Dynamic Chunk Sizing (`FileParserService`):** `max_rows_per_chunk` (default `500`, configurable via Firestore `settings/system`) bounds per-request payload size and output tokens, preventing both `8k+` output truncation and unnecessary RPM multiplication from tiny chunks.
+- **Cloud Run Concurrency & Instance Caps:** Bounding `--max-instances` and `--concurrency` on `structurify-worker` acts as a distributed semaphore across the fleet, capping the maximum number of simultaneous LLM calls regardless of Pub/Sub backlog depth.
+- **In-Worker Semaphore & Token Bucket (Rate Shaping):** Within each worker instance, a local `asyncio.Semaphore` caps in-flight LLM requests per container, while a token-bucket limiter (parameterized by target RPM/TPM) smooths micro-bursts before requests leave the worker instead of relying solely on upstream `429` rejections.
+- **Pub/Sub Queue Depth & Push Flow Control:** `chunk-processing-jobs` buffers burst fan-out asynchronously; configuring push subscription `max_outstanding_messages` and `ack_deadline_seconds` prevents Pub/Sub from pushing faster than workers can drain.
+- **Trade-off:** Tighter concurrency caps, token-bucket pacing, and larger chunks (`500` rows) protect LLM quotas and minimize wasted retry tokens, at the expense of higher queue wait latency on 10,000+ row jobs. Raising concurrency improves wall-clock throughput on paid LLM tiers but requires higher RPM/TPM headroom.
+
+### 6. Retry, DLQ & Idempotency
+**Problem:** Distributed LLM pipelines face two distinct failure modes: transient infrastructure/quota errors (`429`, `5xx`) and semantic/formatting failures (malformed JSON or schema mismatches), as well as partial batch failures mid-job.
+
+**Transient `429` / `5xx` Retries (Exponential Backoff + Jitter):**
+- Inside `LLMEngine.call_gemini_api`, Tenacity retries transient errors up to 5 attempts with exponential backoff (`wait_exponential(multiplier=2, min=10, max=120)`). Adding full random jitter (`wait_random_exponential`) desynchronizes parallel workers so 20+ chunks don't wake up and collide on the same retry boundary ("thundering herd").
+- `is_retryable_exception` fails fast without sleeping on non-recoverable errors: daily quota exhaustion (`PerDay` / `limit: 20`), `400 INVALID_ARGUMENT`, and `404 NOT_FOUND`.
+
+**Schema-Validation Retry Loop (3 Consecutive Malformed Responses):**
+- `ChunkProcessorService` orchestrates a LangGraph `StateGraph` (`extract` → `validate` → `_route_validation`).
+- When the LLM returns malformed JSON (`json.JSONDecodeError`), an empty payload, or a schema violation, `_extract_node` appends `"PREVIOUS ERRORS TO FIX:\n..."` to the prompt on the next iteration so the model can self-correct.
+- **After 3 consecutive failures (`attempts >= 3`):** `_route_validation` exits the loop and returns the accumulated `errors` to `/process-chunk`. Rather than retrying infinitely, `/process-chunk` marks the Firestore job document `status: "failed"` with `error_message` and returns `HTTP 200 OK` to acknowledge the Pub/Sub message—preventing infinite poison-pill redeliveries (and in a DLQ-configured deployment, routing the unprocessable chunk payload to `chunk-processing-dlq` for offline inspection and replay).
+
+**Partial Batch Failures & Idempotency:**
+- **Deterministic Chunk Artifacts:** Each succeeded chunk writes to an idempotent GCS key (`jobs/{job_id}/results/chunk_{chunk_id}.json`) and atomically updates `completed_chunks` and `total_tokens` in Firestore via `@firestore.transactional`.
+- **Surfacing Partial Failures Without Wasting Work:** If chunk *k* fails fatally, Firestore records `status: "failed"` and `error_message` while retaining `completed_chunks` / `total_chunks` for exact progress visibility. Sibling workers check `_is_job_aborted(job_id, db)` (backed by a 15-second in-memory TTL cache) before calling the LLM and abort early without burning additional tokens.
+- **Avoiding Reprocessing of Succeeded Chunks:** Because every completed chunk is already durably stored at `jobs/{job_id}/results/chunk_{chunk_id}.json`, replay/recovery only needs to check `blob.exists()` for `chunk_{chunk_id}.json` (skipping succeeded chunks) and re-enqueue only missing/DLQ chunk IDs before triggering `reducer_svc.reduce_job(job_id)`.
+
+### 7. Observability, Telemetry & Billing
 **Problem:** A highly concurrent, decoupled architecture is incredibly difficult to monitor. We need to prevent "ghost jobs" (silent failures) and strictly track exact compute/token usage for billing and rate-limiting.
 **Solution:** The `AuditService` logs a rich telemetry object to a separate `job_audits` Firestore collection:
 - **Identity:** Captures `user_id` (via Auth) and decoupled `ip_address` (for guest rate-limiting without polluting user accounts).
@@ -159,7 +182,7 @@ sequenceDiagram
 - **Performance Profiling:** Logs exactly when a job starts `started_at` to distinguish between "queue wait time" and true `job_runtime_seconds`. Also logs `file_size_mb` and `total_chunks` (parallelization factor).
 - **Hard Failure Handling:** Every microservice wraps work in `try/except` and forcefully pushes a `log_job_failure` to the audit log on crash, guaranteeing no job gets stuck in `processing`.
 
-### 7. Cost Mitigation & Graceful Cancellation
+### 8. Cost Mitigation & Graceful Cancellation
 **Problem:** If a user submits a massive file by mistake, they need a way to cancel the job mid-flight. Merely purging the Pub/Sub queue orphans the database records ("ghost jobs"). Furthermore, checking Firestore for a cancellation signal before processing every chunk would generate massive read volumes, eating into database quotas.
 **Solution:** Structurify employs a Graceful Cancellation API coupled with an **In-Memory TTL Cache**.
 - When the UI triggers a cancellation, the Firestore document is instantly marked as `cancelled`, and a notification is published to Pub/Sub to instantly dispatch a 'Job Cancelled' email to the user.
